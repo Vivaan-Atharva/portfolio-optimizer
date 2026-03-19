@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "portfolio-optimizer"
+version = "0.1.0"
+description = "Advanced convex portfolio optimization with regime detection"
+requires-python = ">=3.10"
+dependencies = [
+    "cvxpy>=1.4.0",
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.11",
+    "scikit-learn>=1.3",
+    "yfinance>=0.2.36",
+    "streamlit>=1.32",
+    "plotly>=5.20",
+    "statsmodels>=0.14",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "black", "ruff", "mypy"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+
+[tool.ruff]
+line-length = 100
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true

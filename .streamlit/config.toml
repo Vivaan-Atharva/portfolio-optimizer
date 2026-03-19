@@ -1,0 +1,12 @@
+[theme]
+primaryColor = "#00D4AA"
+backgroundColor = "#080C14"
+secondaryBackgroundColor = "#0D1421"
+textColor = "#C8D8E8"
+font = "monospace"
+
+[server]
+runOnSave = true
+
+[client]
+showErrorDetails = false
