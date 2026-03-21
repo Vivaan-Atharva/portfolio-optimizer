@@ -27,6 +27,20 @@ from app.charts import (
     drawdown_chart, weight_heatmap, regime_timeline, rolling_sharpe_chart,
 )
 from app.comparison import build_comparison_table, rank_strategies
+from backtesting.stats import (
+    bootstrap_sharpe_all,
+    pairwise_sharpe_tests,
+    validate_regimes,
+    regime_validation_score,
+)
+from backtesting.monte_carlo import (
+    parametric_monte_carlo,
+    stress_test_portfolio,
+)
+from backtesting.walk_forward import (
+    walk_forward_single,
+    summarise_walk_forward,
+)
 
 # ---------------------------------------------------------------------------
 # Page config — must be first Streamlit call
@@ -275,7 +289,9 @@ if run_button:
             override = None if strategy == "regime_aware" else strategy
             results[strategy] = engine.run(strategy=override)
 
-        st.session_state["results"] = results
+        st.session_state["results"]    = results
+        st.session_state["_prices"]    = prices
+        st.session_state["_benchmark"] = benchmark
         status.update(label=f"[ COMPLETE ] {len(results)} strategies optimized", state="complete")
 
 # ---------------------------------------------------------------------------
@@ -321,8 +337,9 @@ if benchmarks is not None:
 st.markdown("---")
 
 # Tabs
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "PERFORMANCE", "FRONTIER", "DEEP DIVE", "COMPARISON", "REGIMES"
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
+    "PERFORMANCE", "FRONTIER", "DEEP DIVE", "COMPARISON",
+    "REGIMES", "STATISTICS", "MONTE CARLO", "WALK-FORWARD"
 ])
 
 # ── Tab 1 ──
@@ -455,6 +472,330 @@ with tab5:
             aligned.columns = ["return","regime"]
             rows[name] = aligned.groupby("regime")["return"].mean()
         st.dataframe(pd.DataFrame(rows).T.style.format("{:.2%}"), use_container_width=True)
+
+# ── Tab 6: Statistics ──
+with tab6:
+    st.markdown("**BOOTSTRAP SHARPE CONFIDENCE INTERVALS**")
+    st.markdown("""
+    <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#4A7A8A;
+                margin-bottom:16px;line-height:1.8;">
+        10,000 bootstrap resamples · 95% confidence intervals · no normality assumption<br>
+        A strategy is statistically significant if CI lower bound > 0
+    </div>
+    """, unsafe_allow_html=True)
+
+    with st.spinner("Running bootstrap (10,000 resamples)..."):
+        boot_results = bootstrap_sharpe_all(
+            {n: r.returns for n, r in results.items()},
+            n_bootstrap=10_000,
+        )
+
+    # Add benchmarks
+    if benchmarks is not None:
+        bench_boot = bootstrap_sharpe_all(
+            {"SPY": benchmarks["SPY"], "equal_weight": benchmarks["equal_weight"]},
+            n_bootstrap=10_000,
+        )
+        boot_results = pd.concat([boot_results, bench_boot])
+
+    # Color significant rows
+    def highlight_significant(row):
+        if row.get("Significant", False):
+            return ["color: #00D4AA"] * len(row)
+        return ["color: #C8D8E8"] * len(row)
+
+    st.dataframe(
+        boot_results.drop(columns=["bootstrap_dist"], errors="ignore"),
+        use_container_width=True,
+    )
+
+    # Visual CI chart
+    import plotly.graph_objects as go
+    fig_ci = go.Figure()
+    for name, row in boot_results.iterrows():
+        if pd.isna(row.get("Sharpe", np.nan)):
+            continue
+        color = "#00D4AA" if row.get("Significant", False) else "#4A7A8A"
+        fig_ci.add_trace(go.Scatter(
+            x=[row["CI Lower"], row["Sharpe"], row["CI Upper"]],
+            y=[name, name, name],
+            mode="lines+markers",
+            line=dict(color=color, width=2),
+            marker=dict(size=[6, 10, 6], color=color),
+            showlegend=False,
+        ))
+    fig_ci.add_vline(x=0, line_dash="dash", line_color="rgba(255,74,110,0.5)")
+    fig_ci.update_layout(
+        paper_bgcolor="#080C14", plot_bgcolor="#080C14",
+        font=dict(family="IBM Plex Mono", color="#C8D8E8", size=11),
+        height=300, margin=dict(l=0,r=0,t=20,b=0),
+        xaxis=dict(title="Sharpe Ratio", gridcolor="rgba(0,212,170,0.05)"),
+        yaxis=dict(gridcolor="rgba(0,212,170,0.05)"),
+        title=dict(text="95% Bootstrap Confidence Intervals", font=dict(size=11)),
+    )
+    st.plotly_chart(fig_ci, use_container_width=True)
+
+    st.markdown("**PAIRWISE SHARPE SIGNIFICANCE (p-values)**")
+    st.markdown("""
+    <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#4A7A8A;margin-bottom:12px;">
+        Jobson-Korkie (1981) test · H0: Sharpe(A) = Sharpe(B) · p &lt; 0.05 = significant difference
+    </div>
+    """, unsafe_allow_html=True)
+
+    pvals = pairwise_sharpe_tests({n: r.returns for n, r in results.items()})
+    st.dataframe(pvals.style.format("{:.3f}").background_gradient(
+        cmap="RdYlGn_r", vmin=0, vmax=0.1
+    ), use_container_width=True)
+
+    if regimes is not None:
+        st.markdown("**REGIME LABEL VALIDATION**")
+        st.markdown("""
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#4A7A8A;margin-bottom:12px;">
+            Checks whether detected regimes align with known market events.<br>
+            Pass = correct regime detected for &gt;50% of the event period.
+        </div>
+        """, unsafe_allow_html=True)
+
+        val_df = validate_regimes(regimes)
+        score  = regime_validation_score(regimes)
+
+        if len(val_df) > 0:
+            st.dataframe(val_df, use_container_width=True)
+            color = "#00D4AA" if score >= 0.7 else "#F5A623" if score >= 0.5 else "#FF4A6E"
+            st.markdown(f"""
+            <div style="font-family:'IBM Plex Mono',monospace;font-size:13px;
+                        color:{color};margin-top:8px;">
+                REGIME DETECTION SCORE: {score:.0%}
+                {"  ✓ RELIABLE" if score >= 0.7 else "  ⚠ MARGINAL" if score >= 0.5 else "  ✗ UNRELIABLE"}
+            </div>
+            """, unsafe_allow_html=True)
+
+# ── Tab 7: Monte Carlo ──
+with tab7:
+    st.markdown("**MONTE CARLO STRESS TESTING**")
+    st.markdown("""
+    <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#4A7A8A;
+                margin-bottom:16px;line-height:1.8;">
+        1,000 simulations · parametric (multivariate normal) · 36-month horizon<br>
+        Shows distribution of possible outcomes — not just the historical path
+    </div>
+    """, unsafe_allow_html=True)
+
+    if inputs is not None:
+        mu_vals    = inputs["mu"].values / 12        # monthly
+        sigma_vals = inputs["sigma"].values / 12     # monthly
+
+        mc_strategy = st.selectbox(
+            "STRATEGY FOR MC",
+            list(results.keys()),
+            format_func=lambda x: x.replace("_"," ").upper(),
+            key="mc_sel"
+        )
+        mc_horizon = st.slider("Horizon (months)", 12, 60, 36, 6)
+
+        if st.button("▶  RUN MONTE CARLO", key="mc_run"):
+            res_mc = results[mc_strategy]
+            if len(res_mc.weights) > 0:
+                w = res_mc.weights.iloc[-1].reindex(inputs["mu"].index).fillna(0).values
+                w = w / (w.sum() + 1e-12)
+
+                with st.spinner("Simulating 1,000 paths..."):
+                    mc_out = parametric_monte_carlo(
+                        weights=w,
+                        mu=mu_vals,
+                        sigma=sigma_vals,
+                        horizon_months=mc_horizon,
+                        n_simulations=1_000,
+                    )
+
+                # KPI row
+                k1, k2, k3, k4 = st.columns(4)
+                with k1:
+                    st.metric("Median Terminal", f"${mc_out.median_terminal:.2f}")
+                with k2:
+                    st.metric("P5 (Worst 5%)", f"${mc_out.p5_terminal:.2f}")
+                with k3:
+                    st.metric("P95 (Best 5%)", f"${mc_out.p95_terminal:.2f}")
+                with k4:
+                    st.metric("Prob of Loss", f"{mc_out.prob_loss:.1%}")
+
+                # Percentile path chart
+                import plotly.graph_objects as go
+                fig_mc = go.Figure()
+                months = list(range(1, mc_horizon + 1))
+                fills  = {"P95":"rgba(0,212,170,0.08)", "P75":"rgba(0,212,170,0.12)",
+                          "P25":"rgba(0,212,170,0.08)"}
+                colors = {"P5":"#FF4A6E","P25":"#F5A623","P50":"#00D4AA",
+                          "P75":"#F5A623","P95":"#FF4A6E"}
+
+                for col in ["P95","P75","P50","P25","P5"]:
+                    fig_mc.add_trace(go.Scatter(
+                        x=months, y=mc_out.percentile_paths[col],
+                        name=col, mode="lines",
+                        line=dict(color=colors[col],
+                                  width=3 if col == "P50" else 1,
+                                  dash="solid" if col == "P50" else "dot"),
+                    ))
+
+                fig_mc.add_hline(y=1.0, line_dash="dash",
+                                 line_color="rgba(255,255,255,0.2)",
+                                 annotation_text="Break even")
+                fig_mc.update_layout(
+                    paper_bgcolor="#080C14", plot_bgcolor="#080C14",
+                    font=dict(family="IBM Plex Mono", color="#C8D8E8", size=11),
+                    height=380, margin=dict(l=0,r=0,t=20,b=0),
+                    xaxis=dict(title="Month", gridcolor="rgba(0,212,170,0.05)"),
+                    yaxis=dict(title="Portfolio Value ($1 invested)",
+                               gridcolor="rgba(0,212,170,0.05)"),
+                    legend=dict(orientation="h", y=-0.15),
+                    title="Percentile Paths (P5 / P25 / P50 / P75 / P95)",
+                )
+                st.plotly_chart(fig_mc, use_container_width=True)
+
+                # Terminal wealth distribution
+                fig_dist = go.Figure()
+                fig_dist.add_trace(go.Histogram(
+                    x=mc_out.terminal_wealth,
+                    nbinsx=50,
+                    marker_color="#00D4AA",
+                    opacity=0.7,
+                    name="Terminal wealth",
+                ))
+                fig_dist.add_vline(x=1.0, line_dash="dash",
+                                   line_color="#FF4A6E",
+                                   annotation_text="Break even")
+                fig_dist.add_vline(x=mc_out.median_terminal,
+                                   line_color="#00D4AA",
+                                   annotation_text="Median")
+                fig_dist.update_layout(
+                    paper_bgcolor="#080C14", plot_bgcolor="#080C14",
+                    font=dict(family="IBM Plex Mono", color="#C8D8E8", size=11),
+                    height=280, margin=dict(l=0,r=0,t=20,b=0),
+                    xaxis=dict(title="Terminal Value", gridcolor="rgba(0,212,170,0.05)"),
+                    yaxis=dict(title="Count", gridcolor="rgba(0,212,170,0.05)"),
+                    title="Distribution of Terminal Wealth",
+                )
+                st.plotly_chart(fig_dist, use_container_width=True)
+
+        # Stress scenarios (always shown)
+        st.markdown("**STRESS SCENARIO ANALYSIS**")
+        st.markdown("""
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#4A7A8A;margin-bottom:12px;">
+            Simulates portfolio under historical crisis conditions
+        </div>
+        """, unsafe_allow_html=True)
+
+        if st.button("▶  RUN STRESS TESTS", key="stress_run"):
+            sel = st.session_state.get("mc_sel", list(results.keys())[0])
+            res_s = results[sel]
+            if len(res_s.weights) > 0:
+                w = res_s.weights.iloc[-1].reindex(inputs["mu"].index).fillna(0).values
+                w = w / (w.sum() + 1e-12)
+                with st.spinner("Running stress scenarios..."):
+                    stress_df = stress_test_portfolio(
+                        weights=w, mu=mu_vals, sigma=sigma_vals
+                    )
+                st.dataframe(stress_df, use_container_width=True, hide_index=True)
+
+
+# ── Tab 8: Walk-Forward ──
+with tab8:
+    st.markdown("**WALK-FORWARD VALIDATION**")
+    st.markdown("""
+    <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#4A7A8A;
+                margin-bottom:16px;line-height:1.8;">
+        Proper hyperparameter tuning with held-out test set.<br>
+        Train: tune λ, κ, α on historical data · Valid: select best params · Test: honest performance<br>
+        Overfitting ratio = Test Sharpe / Valid Sharpe · closer to 1.0 = less overfit
+    </div>
+    """, unsafe_allow_html=True)
+
+    wf_strategy = st.selectbox(
+        "STRATEGY",
+        ["max_sharpe", "robust_socp", "risk_parity"],
+        format_func=lambda x: x.replace("_"," ").upper(),
+        key="wf_sel"
+    )
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        wf_train_end = st.text_input("Train End", value="2019-12-31", key="wf_te")
+    with col2:
+        wf_valid_end = st.text_input("Valid End", value="2021-12-31", key="wf_ve")
+    with col3:
+        wf_test_end  = st.text_input("Test End",  value="2024-12-31", key="wf_tt")
+
+    if st.button("▶  RUN WALK-FORWARD", key="wf_run"):
+        if inputs is not None:
+            prices_wf    = st.session_state.get("_prices")
+            benchmark_wf = st.session_state.get("_benchmark")
+
+            if prices_wf is None:
+                st.warning("Re-run the backtest first to load price data.")
+            else:
+                with st.spinner(f"Running walk-forward for {wf_strategy}... (may take 1-2 min)"):
+                    wf_result = walk_forward_single(
+                        prices=prices_wf,
+                        benchmark=benchmark_wf,
+                        strategy=wf_strategy,
+                        train_end=wf_train_end,
+                        valid_end=wf_valid_end,
+                        test_end=wf_test_end,
+                    )
+
+                # Results
+                c1, c2, c3, c4 = st.columns(4)
+                or_color = "#00D4AA" if wf_result.overfitting_ratio > 0.7 else "#F5A623" if wf_result.overfitting_ratio > 0.4 else "#FF4A6E"
+                with c1:
+                    st.metric("Best λ", wf_result.best_params.get("risk_aversion", "-"))
+                with c2:
+                    st.metric("Valid Sharpe", f"{wf_result.valid_sharpe:.3f}")
+                with c3:
+                    st.metric("Test Sharpe", f"{wf_result.test_sharpe:.3f}")
+                with c4:
+                    st.metric("Overfitting Ratio", f"{wf_result.overfitting_ratio:.2f}")
+
+                st.markdown(f"""
+                <div style="font-family:'IBM Plex Mono',monospace;font-size:11px;
+                            color:{or_color};margin:12px 0;padding:10px;
+                            background:#0D1421;border-left:3px solid {or_color};">
+                    {"✓ LOW OVERFITTING — test performance close to validation" if wf_result.overfitting_ratio > 0.7
+                     else "⚠ MODERATE OVERFITTING — some parameter sensitivity"
+                     if wf_result.overfitting_ratio > 0.4
+                     else "✗ HIGH OVERFITTING — parameters tuned to historical noise"}
+                </div>
+                """, unsafe_allow_html=True)
+
+                if len(wf_result.all_param_results) > 0:
+                    st.markdown("**FULL GRID SEARCH RESULTS (VALIDATION SET)**")
+                    st.dataframe(
+                        wf_result.all_param_results.sort_values(
+                            "valid_sharpe", ascending=False
+                        ).head(20),
+                        use_container_width=True,
+                    )
+
+                if len(wf_result.test_returns) > 0:
+                    st.markdown("**TEST SET CUMULATIVE RETURNS**")
+                    import plotly.graph_objects as go
+                    cum = (1 + wf_result.test_returns).cumprod()
+                    fig_wf = go.Figure()
+                    fig_wf.add_trace(go.Scatter(
+                        x=cum.index, y=cum.values,
+                        name=f"{wf_strategy} (test)",
+                        line=dict(color="#00D4AA", width=2),
+                    ))
+                    fig_wf.add_hline(y=1.0, line_dash="dash",
+                                     line_color="rgba(255,255,255,0.2)")
+                    fig_wf.update_layout(
+                        paper_bgcolor="#080C14", plot_bgcolor="#080C14",
+                        font=dict(family="IBM Plex Mono", color="#C8D8E8", size=11),
+                        height=300, margin=dict(l=0,r=0,t=20,b=0),
+                        xaxis=dict(gridcolor="rgba(0,212,170,0.05)"),
+                        yaxis=dict(gridcolor="rgba(0,212,170,0.05)"),
+                        title="Held-Out Test Period Performance",
+                    )
+                    st.plotly_chart(fig_wf, use_container_width=True)
 
 # Footer
 st.markdown("---")
